@@ -1,0 +1,889 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Rastreador de Horas de Trabalho</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script type="module">
+        // Importações do Firebase para persistência de dados
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        // import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        // setLogLevel('Debug'); // Descomente para ver logs de debug no console
+
+        // --- Configurações do Ambiente (Injetadas pela plataforma) ---
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        // CORRIGIDO: Referência ajustada de 'initialAuthToken' para '__initial_auth_token'
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let app, db, auth;
+        let userId = 'anon';
+
+        // --- Constantes da Jornada de Trabalho (8h30m Efetivas) ---
+        const TARGET_WORK_DURATION_MINUTES = 510; // 8 horas e 30 minutos
+        const STANDARD_ENTRY_MINUTES = 450; // 07:30 em minutos (7*60 + 30)
+        const STANDARD_EXIT_MINUTES = 1020; // 17:00 em minutos (17*60 + 0)
+        const STANDARD_LUNCH_MINUTES = 60; // 1 hora de almoço
+
+
+        // --- Variáveis de Estado da Aplicação ---
+        let currentMonth = new Date().getMonth() + 1; // 1-12
+        let currentYear = new Date().getFullYear();
+        let currentMonthData = {}; // Dados do Firestore para o mês atual
+        let totalBalanceMinutes = 0; // Saldo total líquido acumulado no mês
+        let totalPositiveMinutes = 0; // Novo: Soma de todos os saldos positivos
+        let totalNegativeMinutes = 0; // Novo: Soma de todos os saldos negativos (em valor absoluto)
+
+        // --- Utilitários de Tempo e Formato ---
+
+        /** Converte HH:MM para minutos desde a meia-noite. */
+        function timeToMinutes(timeStr) {
+            if (!timeStr) return 0;
+            const parts = timeStr.split(':');
+            return parseInt(parts[0], 10) * 60 + parseInt(parts[1], 10);
+        }
+
+        /** Converte minutos desde a meia-noite para HH:MM. */
+        function minutesToTime(minutes) {
+            if (minutes < 0) minutes = 0; // Garante que o tempo não é negativo
+            const h = Math.floor(minutes / 60);
+            const m = minutes % 60;
+            return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+        }
+
+        /** Converte um total de minutos (duração/saldo) para o formato +/- HH:MM. */
+        function formatDuration(minutes) {
+            const sign = minutes < 0 ? '-' : '+';
+            const absMinutes = Math.abs(minutes);
+            const h = Math.floor(absMinutes / 60);
+            const m = absMinutes % 60;
+            return `${sign} ${String(h).padStart(2, '0')}h ${String(m).padStart(2, '0')}m`;
+        }
+        
+        /** Retorna o nome do mês em Português. */
+        function getMonthName(month) {
+            const date = new Date(currentYear, month - 1, 1);
+            return date.toLocaleString('pt-BR', { month: 'long' }).charAt(0).toUpperCase() + date.toLocaleString('pt-BR', { month: 'long' }).slice(1);
+        }
+
+        // --- Lógica de Compensação e Cálculo ---
+
+        /**
+         * Calcula a hora de saída sugerida para compensar a entrada e um saldo específico.
+         */
+        function calculateSuggestedExitWithBalance(entryTimeStr, balanceToCompensate) {
+            let entryMinutes = timeToMinutes(entryTimeStr); // Usado 'let' para aplicar tolerância
+
+            if (entryMinutes === 0) return ' -- ';
+            
+            // --- APLICA TOLERÂNCIA DE ENTRADA AO CÁLCULO DA SUGESTÃO ---
+            const ENTRY_TOLERANCE_START = 420; // 07:00
+            const ENTRY_TOLERANCE_END = 455; // 07:35 (35 minutos)
+            
+            if (entryMinutes >= ENTRY_TOLERANCE_START && entryMinutes <= ENTRY_TOLERANCE_END) {
+                // Se a entrada estiver na janela (07:00 a 07:35), trata como 07:30 para o cálculo da saída.
+                entryMinutes = STANDARD_ENTRY_MINUTES; 
+            }
+            // --- FIM APLICAÇÃO TOLERÂNCIA DE ENTRADA ---
+
+
+            // Duração total padrão esperada (trabalho + almoço): 8h30m + 1h = 570 minutos
+            const STANDARD_TOTAL_DURATION = TARGET_WORK_DURATION_MINUTES + STANDARD_LUNCH_MINUTES;
+
+            // O tempo de trabalho compensatório é o saldo, que é subtraído da duração total
+            let suggestedExitMinutes = entryMinutes + STANDARD_TOTAL_DURATION - balanceToCompensate;
+            
+            // REGRA: Sugestão de saída não pode ser antes das 17:00 se houver saldo POSITIVO.
+            // Esta regra garante que, ao compensar saldo positivo (crédito), a saída sugerida
+            // respeite a tolerância (16:55 a 17:00), forçando o horário mínimo de saída para 17:00 (1020 min).
+            if (balanceToCompensate > 0 && suggestedExitMinutes < STANDARD_EXIT_MINUTES) {
+                suggestedExitMinutes = STANDARD_EXIT_MINUTES; 
+            }
+            // Para saldo negativo, o cálculo (subtrair um negativo = somar) já garante que a saída será após 17:00.
+
+            return minutesToTime(suggestedExitMinutes);
+        }
+
+        /**
+         * Função wrapper para o cálculo dinâmico (usa o saldo total atual)
+         */
+        function calculateSuggestedExit(entryTimeStr) {
+            return calculateSuggestedExitWithBalance(entryTimeStr, totalBalanceMinutes);
+        }
+        
+        /**
+         * Calcula a hora de entrada sugerida para o próximo dia para zerar o saldo POSITIVO acumulado.
+         * @returns {string} Hora formatada (HH:MM) ou '--' se o saldo for zero ou negativo.
+         */
+        function getEntryCompensationSuggestion() {
+            // A sugestão só é feita para saldo POSITIVO
+            if (totalBalanceMinutes > 0) {
+                // Nova Entrada = Entrada Padrão (07:30) + Saldo Positivo
+                const suggestedEntryCompensationMinutes = STANDARD_ENTRY_MINUTES + totalBalanceMinutes;
+                return minutesToTime(suggestedEntryCompensationMinutes);
+            }
+            return '--';
+        }
+        
+        /**
+         * Calcula a hora de saída sugerida (após 17:00) para zerar o saldo NEGATIVO acumulado.
+         * @returns {string} Hora formatada (HH:MM) ou '--' se o saldo for zero ou positivo.
+         */
+        function getExitCompensationSuggestion() {
+            // A sugestão só é feita para saldo NEGATIVO
+            if (totalBalanceMinutes < 0) {
+                // Saída Sugerida = Saída Padrão (17:00) + Horas a Compensar (|totalBalanceMinutes|)
+                const minutesToCompensate = Math.abs(totalBalanceMinutes);
+                const suggestedExitMinutes = STANDARD_EXIT_MINUTES + minutesToCompensate;
+                return minutesToTime(suggestedExitMinutes);
+            }
+            return '--';
+        }
+
+        /**
+         * NOVO: Calcula e atualiza a soma total de saldos positivos e negativos.
+         */
+        function calculateSeparateBalances() {
+            totalPositiveMinutes = 0;
+            totalNegativeMinutes = 0;
+            
+            const records = currentMonthData.dailyRecords || {};
+            
+            Object.keys(records).forEach(dayStr => {
+                const record = records[dayStr];
+                if (record && record.balanceMinutes !== undefined) {
+                    const balance = record.balanceMinutes;
+                    if (balance > 0) {
+                        totalPositiveMinutes += balance;
+                    } else if (balance < 0) {
+                        // Saldo negativo em valor absoluto
+                        totalNegativeMinutes += Math.abs(balance);
+                    }
+                }
+            });
+        }
+
+
+        /**
+         * Calcula a duração trabalhada e o saldo diário/acumulado, aplicando as tolerâncias.
+         */
+        function calculateBalance(day, entryTimeStr, exitTimeStr) {
+            let entryMinutes = timeToMinutes(entryTimeStr);
+            let exitMinutes = timeToMinutes(exitTimeStr);
+
+            if (entryMinutes === 0 || exitMinutes === 0 || exitMinutes <= entryMinutes) {
+                return { worked: 0, balance: 0, balanceText: '--' };
+            }
+
+            // --- INÍCIO: IMPLEMENTAÇÃO DAS TOLERÂNCIAS ---
+
+            // 1. Aplica Tolerância de ENTRADA (07:00 a 07:35 -> Trata como 07:30)
+            const ENTRY_TOLERANCE_START = 420; // 07:00
+            const ENTRY_TOLERANCE_END = 455; // 07:35 (35 minutos)
+            
+            // Se a entrada for na janela de tolerância (07:00 a 07:35), trata como 07:30 (450).
+            // Se for 07:36 ou mais tarde, usa o tempo real (entryMinutes), contando o atraso a partir de 07:30.
+            if (entryMinutes >= ENTRY_TOLERANCE_START && entryMinutes <= ENTRY_TOLERANCE_END) {
+                // Se a entrada estiver na janela, forçamos o ponto inicial a ser o padrão (7:30), 
+                // para que não gere saldo +/- na tolerância.
+                entryMinutes = STANDARD_ENTRY_MINUTES; 
+            }
+            
+            // 2. Aplica Tolerância de SAÍDA (16:55 a 17:00 -> Trata como 17:00)
+            const EXIT_TOLERANCE_START = 1015; // 16:55
+            const EXIT_TOLERANCE_END = 1020; // 17:00
+
+            // Se a saída for na janela de tolerância (16:55 a 17:00), trata como 17:00 (1020).
+            if (exitMinutes >= EXIT_TOLERANCE_START && exitMinutes <= EXIT_TOLERANCE_END) {
+                // Se a saída estiver na janela, forçamos o ponto final a ser o padrão (17:00),
+                // para que não conte saída antecipada.
+                exitMinutes = STANDARD_EXIT_MINUTES; 
+            }
+
+            // --- FIM: IMPLEMENTAÇÃO DAS TOLERÂNCIAS ---
+
+
+            // Duração total do ponto ao ponto (Ex: 07:30 a 17:00 = 570 min)
+            // Usa os valores de entryMinutes e exitMinutes JÁ AJUSTADOS pela tolerância.
+            const totalDuration = exitMinutes - entryMinutes;
+
+            // Dedução do almoço (Assume 1 hora se a jornada total foi longa o suficiente)
+            const lunchDeduction = totalDuration >= 360 ? STANDARD_LUNCH_MINUTES : 0; // 360 min = 6 horas
+
+            const workedDuration = totalDuration - lunchDeduction;
+
+            // Saldo diário (positivo = horas extras, negativo = horas a compensar)
+            const balanceMinutes = workedDuration - TARGET_WORK_DURATION_MINUTES;
+
+            // --- Recalcular o Saldo Total Acumulado (para garantir precisão) ---
+            let newTotalBalance = 0;
+            
+            // 1. Clonar os registros e atualizar o dia atual (ou o dia está sendo deletado)
+            const tempRecords = JSON.parse(JSON.stringify(currentMonthData.dailyRecords || {}));
+            
+            if (entryTimeStr || exitTimeStr) {
+                 // Se o dia está sendo salvo/atualizado
+                tempRecords[String(day)] = { balanceMinutes: balanceMinutes };
+            } else {
+                // Se o dia está sendo deletado (chamado por deleteDayRecord)
+                // O registro já foi removido de currentMonthData.dailyRecords antes desta chamada
+                // Basta re-somar o que sobrou.
+            }
+
+            // 2. Coletar todas as chaves de dias e ordenar
+            const dayKeys = Object.keys(tempRecords).map(Number).sort((a, b) => a - b);
+            
+            // 3. Somar os saldos
+            dayKeys.forEach(d => {
+                const record = tempRecords[d];
+                if (record && record.balanceMinutes !== undefined) {
+                    newTotalBalance += record.balanceMinutes;
+                }
+            });
+
+            // Atualiza a variável global
+            totalBalanceMinutes = newTotalBalance;
+
+            return {
+                worked: workedDuration,
+                balance: balanceMinutes,
+                balanceText: formatDuration(balanceMinutes)
+            };
+        }
+
+        /**
+         * (Conteúdo removido conforme solicitação)
+         */
+        function getNextDayAdjustment() {
+            return ""; 
+        }
+
+        /**
+         * Calcula a altura do cabeçalho fixo e ajusta o espaçador.
+         */
+        function updateSpacerHeight() {
+            const fixedControls = document.getElementById('fixed-controls');
+            const spacerDiv = document.getElementById('spacer-div');
+            if (fixedControls && spacerDiv) {
+                // Mede a altura real do elemento fixo
+                const actualHeight = fixedControls.offsetHeight; 
+                // Define a altura do espaçador para igualar a altura do fixo
+                spacerDiv.style.height = `${actualHeight}px`;
+            }
+        }
+
+
+        // --- Lógica de Renderização da Lista de Dias ---
+
+        /** Gera os dias do mês na UI e exibe os resultados em formato de lista. */
+        function renderCalendar() {
+            const calendarGrid = document.getElementById('calendar-grid');
+            const monthTitle = document.getElementById('month-title');
+            calendarGrid.innerHTML = '';
+
+            monthTitle.textContent = `${getMonthName(currentMonth)} de ${currentYear}`;
+            
+            const daysInMonth = new Date(currentYear, currentMonth, 0).getDate();
+            const today = new Date();
+            const isCurrentMonth = today.getMonth() + 1 === currentMonth && today.getFullYear() === currentYear;
+
+            // Gerar dias do mês
+            for (let day = 1; day <= daysInMonth; day++) {
+                const dayStr = String(day);
+                const record = currentMonthData.dailyRecords?.[dayStr] || {};
+                let entry = record.entry || '';
+                let exit = record.exit || '';
+                
+                const isToday = isCurrentMonth && day === today.getDate();
+                const dayOfWeekIndex = new Date(currentYear, currentMonth - 1, day).getDay(); // 0=Dom, 6=Sáb
+                const dayOfWeekNames = ['DOM', 'SEG', 'TER', 'QUA', 'QUI', 'SEX', 'SÁB'];
+                const dayOfWeek = dayOfWeekNames[dayOfWeekIndex];
+                
+                // Define se é fim de semana (bloqueado)
+                const isWeekend = dayOfWeekIndex === 0 || dayOfWeekIndex === 6;
+                const isHomeOffice = record.isHomeOffice || false; // Estado HO
+
+                // --- Atributos e Classes de Bloqueio ---
+                const disabledAttr = isWeekend ? 'disabled' : '';
+                
+                // Adiciona a desabilitação para HO (se não for fim de semana)
+                const entryDisabled = isWeekend || isHomeOffice;
+                const exitDisabled = isWeekend || isHomeOffice;
+
+                const entryInputClass = entryDisabled ? 'bg-gray-200/50 cursor-not-allowed' : 'bg-white/90';
+                const exitInputClass = exitDisabled ? 'bg-gray-200/50 cursor-not-allowed' : 'bg-white/90';
+                
+                const saveButtonClasses = isWeekend 
+                    ? 'bg-gray-300 text-gray-500 cursor-not-allowed' 
+                    : 'bg-indigo-600 text-white hover:bg-indigo-700';
+                const clearButtonClasses = isWeekend 
+                    ? 'bg-gray-200 text-gray-400 cursor-not-allowed' 
+                    : 'bg-red-100 text-red-600 hover:bg-red-200';
+
+                // --- Lógica de exibição da Saída Sugerida ---
+                let suggestedExitTimeDisplay = ' -- ';
+
+                if (entry) {
+                    if (record.suggestedExit && exit) {
+                        // Se o registro já foi salvo E a saída foi preenchida, usa o valor FIXO salvo
+                        suggestedExitTimeDisplay = record.suggestedExit;
+                    } else {
+                        // Se for um registro novo ou editado, calcula dinamicamente
+                        suggestedExitTimeDisplay = calculateSuggestedExit(entry);
+                    }
+                }
+
+                const dayDiv = document.createElement('div');
+                dayDiv.className = `p-4 rounded-xl shadow-md transition-all 
+                                    ${isWeekend ? 'bg-red-50/70 border-red-300 opacity-70' : 'bg-white border-gray-200'} 
+                                    ${isToday ? 'ring-2 ring-indigo-500/60 border-indigo-600 font-bold' : 'hover:shadow-lg'}
+                                    border grid grid-cols-1 md:grid-cols-5 md:gap-4 items-center`;
+                
+                dayDiv.innerHTML = `
+                    <!-- Coluna 1: Dia e Semana + Checkbox HO (1 col) -->
+                    <div class="col-span-full md:col-span-1 flex flex-col items-start justify-center mb-2 md:mb-0 md:border-r md:border-gray-200 md:pr-4">
+                        <span class="text-3xl text-indigo-800 font-extrabold">${day}</span>
+                        <span class="text-sm font-medium text-gray-500">${dayOfWeek}</span>
+                        
+                        <!-- Checkbox Home Office -->
+                        <div class="mt-2 flex items-center space-x-2">
+                            <input type="checkbox" id="ho-${day}" data-day="${day}" ${isHomeOffice ? 'checked' : ''}
+                                onchange="handleHomeOfficeChange(this)"
+                                class="h-4 w-4 text-indigo-600 border-gray-300 rounded focus:ring-indigo-500 cursor-pointer"
+                                ${disabledAttr}>
+                            <label for="ho-${day}" class="text-xs font-medium text-gray-600 select-none">Home Office</label>
+                        </div>
+                    </div>
+
+                    <!-- Coluna 2: Entrada (1 col) -->
+                    <div class="col-span-full md:col-span-1 mb-2 md:mb-0">
+                        <label for="entry-${day}" class="block text-xs font-medium text-gray-500">Entrada</label>
+                        <input type="time" id="entry-${day}" value="${entry}" data-day="${day}"
+                            onchange="handleEntryChange(this)"
+                            class="mt-1 block w-full rounded-lg border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2 border ${entryInputClass} text-lg font-medium"
+                            ${entryDisabled ? 'disabled' : ''}>
+                    </div>
+
+                    <!-- Coluna 3: Saída Sugerida (1 col) -->
+                    <div class="col-span-full md:col-span-1 mb-2 md:mb-0">
+                        <span class="block text-xs font-medium text-gray-500">Saída Sug. (Comp. Total):</span>
+                        <div class="text-lg font-bold p-2 rounded-lg ${entry ? 'bg-yellow-100 text-yellow-800' : 'bg-gray-100 text-gray-500'}">
+                             <span id="suggested-exit-${day}">${suggestedExitTimeDisplay}</span>
+                        </div>
+                    </div>
+
+                    <!-- Coluna 4: Saída Real (1 col) -->
+                    <div class="col-span-full md:col-span-1 mb-2 md:mb-0">
+                        <label for="exit-${day}" class="block text-xs font-medium text-gray-500">Saída Real</label>
+                        <input type="time" id="exit-${day}" value="${exit}" data-day="${day}"
+                            class="mt-1 block w-full rounded-lg border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2 border ${exitInputClass} text-lg font-medium"
+                            ${exitDisabled ? 'disabled' : ''}>
+                    </div>
+                    
+                    <!-- Coluna 5: Botões Salvar/Limpar (1 col, empilhados) -->
+                    <div class="col-span-full md:col-span-1 mb-2 md:mb-0 flex flex-col justify-center h-full">
+                        <div class="flex flex-col space-y-1.5 mt-2"> 
+                            <button onclick="saveDayRecord(${day})"
+                                class="p-2.5 rounded-lg transition duration-150 shadow-md text-sm font-bold ${saveButtonClasses}"
+                                ${disabledAttr}>
+                                Salvar
+                            </button>
+                            <button onclick="confirmDeleteRecord(${day})"
+                                class="p-2.5 rounded-lg transition duration-150 shadow-md text-sm font-bold ${clearButtonClasses}"
+                                ${disabledAttr}>
+                                Limpar
+                            </button>
+                        </div>
+                    </div>
+                `;
+                calendarGrid.appendChild(dayDiv);
+            }
+
+            // --- Atualizar Painel de Resultados (NOVO LAYOUT DE 3 COLUNAS) ---
+            const totalBalanceEl = document.getElementById('total-balance');
+            
+            // --- Lógica dinâmica para a Coluna 3 do cabeçalho ---
+            const summaryMetricContainer = document.getElementById('suggested-entry-summary');
+            // O primeiro span dentro do container é o rótulo
+            const suggestionLabelEl = summaryMetricContainer.querySelector('span:first-child');
+            const entrySuggestionTimeEl = document.getElementById('entry-suggestion-time');
+            
+            let suggestionTime;
+            let suggestionLabel;
+            let suggestionTextColor;
+
+            if (totalBalanceMinutes > 0) {
+                // Saldo Positivo: Sugere ENTRADA mais tarde (Green/Verde)
+                suggestionTime = getEntryCompensationSuggestion();
+                suggestionLabel = 'Entrada Sug. P/ Comp. (+):';
+                suggestionTextColor = 'text-green-300';
+                
+            } else if (totalBalanceMinutes < 0) {
+                // Saldo Negativo: Sugere SAÍDA mais tarde (Red/Vermelho)
+                suggestionTime = getExitCompensationSuggestion();
+                suggestionLabel = 'Saída Sug. (Comp. Total):';
+                suggestionTextColor = 'text-red-300'; // Cor vermelha para indicar débito
+                
+            } else {
+                // Saldo Zero: Não sugere nada (neutro)
+                suggestionTime = '--';
+                suggestionLabel = 'Entrada Sug. P/ Comp. (+):'; 
+                suggestionTextColor = 'text-white/60';
+            }
+            
+            // 1. Atualiza Saldo Acumulado (agora 4xl)
+            const balanceColor = totalBalanceMinutes > 0 ? 'text-green-300' : totalBalanceMinutes < 0 ? 'text-red-300' : 'text-white';
+            totalBalanceEl.innerHTML = `
+                <span class="text-base font-medium text-white/80 block mb-1">Saldo Acumulado:</span>
+                <span class="text-4xl font-extrabold ${balanceColor}">
+                    ${formatDuration(totalBalanceMinutes)}
+                </span>
+            `;
+
+            // 2. Atualiza a Coluna 3 do cabeçalho
+            suggestionLabelEl.textContent = suggestionLabel;
+            entrySuggestionTimeEl.textContent = suggestionTime;
+            entrySuggestionTimeEl.className = `text-4xl font-extrabold ${suggestionTextColor}`;
+
+
+            // 3. Remove conteúdo da seção de ajuste longo (mantendo o div vazio)
+            document.getElementById('next-day-adjustment-content').innerHTML = ``;
+
+             // Adicionar o ID do Usuário (Obrigatório)
+            document.getElementById('user-id-display').textContent = `ID: ${userId}`;
+            
+            // --- NOVO: Renderizar o resumo de saldos Positivo e Negativo ---
+            // As variáveis totalPositiveMinutes e totalNegativeMinutes são atualizadas em calculateSeparateBalances()
+            document.getElementById('summary-positive-total').textContent = formatDuration(totalPositiveMinutes).substring(2);
+            document.getElementById('summary-negative-total').textContent = formatDuration(totalNegativeMinutes).substring(2);
+            // --- FIM NOVO ---
+        }
+
+        // --- Handlers de Eventos da UI ---
+        
+        // NOVO: Handler para o checkbox Home Office
+        window.handleHomeOfficeChange = function(checkbox) {
+            const day = checkbox.dataset.day;
+            const isChecked = checkbox.checked;
+            
+            const entryInput = document.getElementById(`entry-${day}`);
+            const exitInput = document.getElementById(`exit-${day}`);
+            
+            // Classes para desabilitar visualmente
+            const disabledClass = 'bg-gray-200/50 cursor-not-allowed';
+            // FIX: Dividir a string de classes para usar com classList.add/remove
+            const disabledClasses = disabledClass.split(' '); 
+            const enabledClass = 'bg-white/90';
+
+            if (isChecked) {
+                // Set standard times
+                entryInput.value = '07:30';
+                exitInput.value = '17:00';
+                
+                // Disable manual inputs visually and functionally
+                entryInput.disabled = true;
+                exitInput.disabled = true;
+                
+                entryInput.classList.remove(enabledClass);
+                entryInput.classList.add(...disabledClasses); // FIX: Usa spread operator
+                
+                exitInput.classList.remove(enabledClass);
+                exitInput.classList.add(...disabledClasses); // FIX: Usa spread operator
+
+                // Trigger change to update suggested exit display
+                handleEntryChange(entryInput); 
+            } else {
+                // Clear times and enable inputs
+                entryInput.value = '';
+                exitInput.value = '';
+                entryInput.disabled = false;
+                exitInput.disabled = false;
+                
+                entryInput.classList.remove(...disabledClasses); // FIX: Usa spread operator
+                entryInput.classList.add(enabledClass);
+                
+                exitInput.classList.remove(...disabledClasses); // FIX: Usa spread operator
+                exitInput.classList.add(enabledClass);
+                
+                // Clear suggested exit display
+                document.getElementById(`suggested-exit-${day}`).textContent = ' -- ';
+            }
+            
+            // Chamar a função de salvar para persistir o estado HO e os horários automáticos
+            saveDayRecord(day);
+        }
+        // FIM NOVO
+
+        // Chamado quando a Hora de Entrada muda
+        window.handleEntryChange = function(input) {
+            const day = input.dataset.day;
+            const entryTimeStr = input.value;
+            // Recalcula a saída sugerida baseada na nova entrada e no saldo acumulado (dinamicamente)
+            const suggestedExitTime = calculateSuggestedExit(entryTimeStr); 
+            document.getElementById(`suggested-exit-${day}`).textContent = suggestedExitTime;
+        }
+
+        window.handleExitChange = function(input) {
+            // Esta função pode ficar vazia
+        }
+
+        // Chamado ao clicar no botão 'Salvar'
+        window.saveDayRecord = async function(day) {
+            const dayStr = String(day);
+            const entryInput = document.getElementById(`entry-${day}`);
+            const exitInput = document.getElementById(`exit-${day}`);
+            
+            const entryTimeStr = entryInput.value;
+            const exitTimeStr = exitInput.value;
+
+            // NOVO: Captura o estado HO
+            const hoCheckbox = document.getElementById(`ho-${day}`);
+            const isHomeOffice = hoCheckbox ? hoCheckbox.checked : false;
+
+            if (!entryTimeStr && !exitTimeStr) {
+                 showMessage('Por favor, insira pelo menos um horário de entrada ou saída.', 'bg-red-500');
+                 return;
+            }
+
+            // --- NOVO: 1. Calcular Saldo Acumulado até o dia anterior para fixar a Saída Sugerida ---
+            const balanceBeforeThisDay = totalBalanceMinutes - (currentMonthData.dailyRecords[dayStr]?.balanceMinutes || 0);
+
+            let suggestedExitToSave = '';
+            if (entryTimeStr) {
+                // Usa o saldo até o dia anterior para calcular a sugestão de compensação
+                suggestedExitToSave = calculateSuggestedExitWithBalance(entryTimeStr, balanceBeforeThisDay);
+            }
+            // FIM NOVO
+
+            // 2. Calcular métricas do dia e o NOVO SALDO TOTAL (Isso atualiza totalBalanceMinutes)
+            const { worked, balance, balanceText } = calculateBalance(day, entryTimeStr, exitTimeStr);
+
+            // 3. Montar o novo registro
+            const newRecord = {
+                entry: entryTimeStr,
+                exit: exitTimeStr,
+                suggestedExit: suggestedExitToSave, // Salva o valor fixo da sugestão
+                targetDurationMinutes: TARGET_WORK_DURATION_MINUTES,
+                workedDurationMinutes: worked,
+                balanceMinutes: balance,
+                balanceText: balanceText,
+                isHomeOffice: isHomeOffice, // Salva o estado HO
+                lastUpdated: new Date().toISOString()
+            };
+
+            // Garantir que a estrutura dailyRecords exista
+            if (!currentMonthData.dailyRecords) {
+                currentMonthData.dailyRecords = {};
+            }
+
+            // Atualizar o registro do dia localmente
+            currentMonthData.dailyRecords[dayStr] = newRecord;
+            
+            // NOVO: Recalcula saldos separados antes de salvar
+            calculateSeparateBalances();
+
+            // 4. Preparar o documento do mês para salvar (incluindo o saldo total do mês)
+            const monthDocId = `${currentYear}-${String(currentMonth).padStart(2, '0')}`;
+            const docRef = doc(db, getMonthCollectionPath(), monthDocId);
+
+            const dataToSave = {
+                month: currentMonth,
+                year: currentYear,
+                dailyRecords: currentMonthData.dailyRecords,
+                totalBalanceMinutes: totalBalanceMinutes, // Variável global atualizada
+                lastUpdated: new Date().toISOString()
+            };
+
+            try {
+                await setDoc(docRef, dataToSave);
+                showMessage(`Registro do dia ${day} salvo!`, 'bg-green-600');
+                // O onSnapshot garantirá que a tela seja atualizada com o novo saldo total e a nova sugestão de entrada.
+            } catch (error) {
+                console.error("Erro ao salvar registro no Firestore:", error);
+                showMessage('Erro ao salvar os dados. Verifique a conexão.', 'bg-red-600');
+            }
+        }
+        
+        // Deleta o registro do dia no Firestore e recalcula o saldo
+        window.deleteDayRecord = async function(day) {
+            const dayStr = String(day);
+            
+            // 1. Remove o registro do dia localmente
+            if (currentMonthData.dailyRecords && currentMonthData.dailyRecords[dayStr]) {
+                delete currentMonthData.dailyRecords[dayStr];
+            }
+
+            // 2. Recalcular o Saldo Total Acumulado 
+            // Chamamos a função com strings vazias para forçar o recalculo baseado nos registros restantes
+            calculateBalance(day, '', ''); 
+            
+            // NOVO: Recalcula saldos separados antes de salvar
+            calculateSeparateBalances();
+
+            // 3. Salvar no Firestore
+            const monthDocId = `${currentYear}-${String(currentMonth).padStart(2, '0')}`;
+            const docRef = doc(db, getMonthCollectionPath(), monthDocId);
+
+            const dataToSave = {
+                month: currentMonth,
+                year: currentYear,
+                dailyRecords: currentMonthData.dailyRecords,
+                totalBalanceMinutes: totalBalanceMinutes, 
+                lastUpdated: new Date().toISOString()
+            };
+
+            try {
+                await setDoc(docRef, dataToSave);
+                showMessage(`Registro do dia ${day} deletado!`, 'bg-red-600');
+                // O onSnapshot garantirá a atualização da UI
+            } catch (error) {
+                console.error("Erro ao deletar registro no Firestore:", error);
+                showMessage('Erro ao deletar os dados.', 'bg-red-600');
+            }
+        }
+
+        // Navegar entre os meses
+        window.changeMonth = function(delta) {
+            currentMonth += delta;
+            if (currentMonth > 12) {
+                currentMonth = 1;
+                currentYear++;
+            } else if (currentMonth < 1) {
+                currentMonth = 12;
+                currentYear--;
+            }
+            loadMonthData();
+        }
+
+        // --- Funções Firebase (Armazenamento de Dados Privados) ---
+
+        function getMonthCollectionPath() {
+            // Caminho para dados privados do usuário: /artifacts/{appId}/users/{userId}/work_log
+            return `artifacts/${appId}/users/${userId}/work_log`;
+        }
+
+        async function loadMonthData() {
+            if (!db || !userId) {
+                console.warn("Firestore não inicializado ou userId indisponível.");
+                return;
+            }
+
+            // Desliga listener anterior
+            if (window.unsubscribeListener) {
+                window.unsubscribeListener();
+            }
+            
+            const monthDocId = `${currentYear}-${String(currentMonth).padStart(2, '0')}`;
+            const docRef = doc(db, getMonthCollectionPath(), monthDocId);
+
+            // Inicia o listener em tempo real (onSnapshot)
+            window.unsubscribeListener = onSnapshot(docRef, (docSnap) => {
+                if (docSnap.exists()) {
+                    currentMonthData = docSnap.data();
+                    totalBalanceMinutes = currentMonthData.totalBalanceMinutes || 0;
+                    if (!currentMonthData.dailyRecords) currentMonthData.dailyRecords = {};
+                    
+                    // NOVO: Recalcula saldos separados após carregar os dados
+                    calculateSeparateBalances(); 
+                    
+                    console.log(`Dados do mês ${monthDocId} carregados. Saldo total: ${formatDuration(totalBalanceMinutes)}. Positivo: ${formatDuration(totalPositiveMinutes)}, Negativo: -${formatDuration(totalNegativeMinutes)}`);
+                } else {
+                    currentMonthData = { dailyRecords: {}, totalBalanceMinutes: 0, month: currentMonth, year: currentYear };
+                    totalBalanceMinutes = 0;
+                    calculateSeparateBalances(); // Zera os saldos separados
+                    console.log(`Nenhum dado encontrado para o mês ${monthDocId}.`);
+                }
+                renderCalendar();
+                updateSpacerHeight(); // Chamada importante para ajustar o espaçador
+            }, (error) => {
+                console.error("Erro ao ouvir dados do Firestore:", error);
+                showMessage('Erro ao carregar dados em tempo real.', 'bg-red-600');
+            });
+        }
+
+        async function initFirebase() {
+            if (!firebaseConfig) {
+                document.getElementById('app-container').innerHTML = '<p class="text-center text-red-500">Configuração do Firebase não encontrada.</p>';
+                return;
+            }
+            
+            try {
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                
+                // Autenticação com o token fornecido ou anônima
+                if (initialAuthToken) {
+                    const userCredential = await signInWithCustomToken(auth, initialAuthToken);
+                    userId = userCredential.user.uid;
+                } else {
+                    const userCredential = await signInAnonymously(auth);
+                    userId = userCredential.user.uid;
+                }
+                
+                loadMonthData();
+            } catch (error) {
+                console.error("Erro na inicialização do Firebase ou Autenticação:", error);
+                showMessage('Falha na autenticação ou inicialização.', 'bg-red-600');
+            }
+        }
+
+        // --- UI Feedback e Confirmação Customizada ---
+
+        function showMessage(message, className) {
+            const messageBox = document.getElementById('message-box');
+            messageBox.textContent = message;
+            // ALTERADO: Estilo ajustado para ser inline, menor e sem margem de bloco
+            messageBox.className = `px-2 py-1 rounded-lg text-white text-center text-sm font-medium transition-all duration-300 ${className}`;
+            messageBox.style.opacity = 1;
+            
+            setTimeout(() => {
+                messageBox.style.opacity = 0;
+            }, 5000); // Tempo de exibição de volta para 5 segundos (5000ms)
+        }
+        
+        // Esconde o modal de confirmação
+        window.hideConfirmation = function() {
+            document.getElementById('confirmation-modal').style.display = 'none';
+        }
+
+        // Exibe o modal de confirmação para deletar um registro
+        window.confirmDeleteRecord = function(day) {
+            const modal = document.getElementById('confirmation-modal');
+            const messageEl = document.getElementById('confirmation-message');
+            const confirmBtn = document.getElementById('confirm-yes');
+            
+            messageEl.textContent = `Deseja realmente deletar o registro do dia ${day}?`;
+            
+            // Remove handlers anteriores e adiciona o novo handler
+            // A confirmação chama a função de deleção
+            confirmBtn.onclick = function() {
+                deleteDayRecord(day);
+                hideConfirmation();
+            };
+            
+            modal.style.display = 'flex';
+        }
+
+        // Inicializar a aplicação ao carregar a página
+        window.onload = initFirebase;
+    </script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #eef2ff; /* Fundo mais suave */
+        }
+        input[type="time"] {
+            -webkit-appearance: none;
+            -moz-appearance: none;
+            appearance: none;
+            cursor: pointer;
+        }
+        /* Definir explicitamente a cor do fundo fixo */
+        #fixed-controls {
+            background-color: #eef2ff;
+        }
+    </style>
+</head>
+<body class="p-0 min-h-screen"> <!-- Remove padding do body, coloca no fixo -->
+
+    <!-- Modal de Confirmação (customizado) -->
+    <div id="confirmation-modal" class="fixed inset-0 bg-gray-900 bg-opacity-50 hidden items-center justify-center p-4 z-50">
+        <div class="bg-white p-6 rounded-xl shadow-2xl max-w-sm w-full text-center">
+            <p id="confirmation-message" class="text-lg font-semibold mb-6 text-gray-800"></p>
+            <div class="flex justify-around space-x-4">
+                <button id="confirm-yes" class="px-4 py-2 bg-red-600 text-white font-bold rounded-lg hover:bg-red-700 transition">Sim, Deletar</button>
+                <button id="confirm-no" onclick="hideConfirmation()" class="px-4 py-2 bg-gray-300 text-gray-800 font-bold rounded-lg hover:bg-gray-400 transition">Cancelar</button>
+            </div>
+        </div>
+    </div>
+    
+    <!-- Container Fixo no Topo -->
+    <div id="fixed-controls" class="fixed top-0 left-0 right-0 z-50 shadow-xl py-2 px-4 md:px-8">
+        <div class="max-w-7xl mx-auto">
+            
+            <!-- CABEÇALHO COMPACTADO -->
+            <header class="mb-1">
+                <p class="text-sm font-semibold text-gray-500" id="user-id-display"></p>
+            </header>
+
+            <!-- Seletor de Mês e Resumo de Saldo em 3 Colunas -->
+            <div class="p-3 sm:p-4 rounded-3xl bg-gradient-to-br from-indigo-600 to-blue-700 shadow-xl text-white">
+                
+                <!-- Título + Mensagem na mesma linha -->
+                <div class="flex justify-between items-center mb-2 border-b border-white/30 pb-1">
+                    <h3 class="text-xl font-semibold">Controle de Saldo Mensal</h3>
+                    <div id="message-box" class="opacity-0 text-sm font-medium transition-all duration-300"></div>
+                </div>
+                
+                <div id="summary-metrics" class="grid grid-cols-1 sm:grid-cols-3 gap-6 text-center">
+                    
+                    <!-- COLUNA 1: SELETOR DE MÊS -->
+                    <div class="flex flex-col items-center justify-center p-2 rounded-lg bg-white/10">
+                        <span class="text-base font-light text-white/80 mb-2">Mês Atual</span>
+                        <div class="flex items-center space-x-3">
+                            <button onclick="changeMonth(-1)" class="p-1.5 bg-indigo-800/70 text-white rounded-full hover:bg-indigo-700 transition duration-150 shadow-md" aria-label="Mês anterior">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" /></svg>
+                            </button>
+                            <h2 id="month-title" class="text-2xl font-extrabold tracking-wider"></h2>
+                            <button onclick="changeMonth(1)" class="p-1.5 bg-indigo-800/70 text-white rounded-full hover:bg-indigo-700 transition duration-150 shadow-md" aria-label="Próximo mês">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" /></svg>
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- COLUNA 2: SALDO ACUMULADO (LÍQUIDO) -->
+                    <div id="total-balance" class="p-3 border-t border-white/30 sm:border-t-0 sm:border-l">
+                        <span class="text-base font-medium text-white/80 block mb-1">Calculando Saldo...</span>
+                    </div>
+                    
+                    <!-- COLUNA 3: ENTRADA/SAÍDA SUGERIDA (Dinâmico) -->
+                    <div id="suggested-entry-summary" class="p-3 border-t border-white/30 sm:border-t-0 sm:border-l">
+                        <span class="text-base font-medium text-white/80 block mb-1">Entrada Sug. P/ Comp. (+):</span> 
+                        <span id="entry-suggestion-time" class="text-4xl font-extrabold text-white">--</span>
+                    </div>
+                </div>
+
+                <div id="next-day-adjustment-content"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 2. Spacer para evitar que o conteúdo rolável fique por baixo do fixo -->
+    <div id="spacer-div" class="w-full"></div> 
+
+    <!-- 3. Container Principal (apenas para o conteúdo rolável: lista e footer) -->
+    <div id="app-container" class="max-w-7xl mx-auto bg-white rounded-3xl shadow-2xl p-4 md:p-10 pt-0">
+        
+        <!-- CABEÇALHO DA LISTA REMOVIDO CONFORME SOLICITADO -->
+        
+        <!-- Lista de Dias (Cada item é uma linha) -->
+        <div id="calendar-grid" class="grid grid-cols-1 gap-4">
+            <p class-="col-span-full text-center text-gray-500 p-10">Iniciando a aplicação...</p>
+        </div>
+
+        <!-- NOVO: Resumo Detalhado dos Saldos no Final da Página -->
+        <div class="mt-10 pt-6 border-t border-gray-200">
+            <h4 class="text-lg font-bold text-gray-700 mb-4">Soma Total de Horas no Mês</h4>
+            <div class="max-w-lg mx-auto grid grid-cols-2 gap-4 text-center font-semibold">
+                <div class="bg-green-50 p-4 rounded-xl border border-green-200 shadow-md">
+                    <span class="block text-xs font-medium text-green-700 mb-1">Total de Horas Extras (+)</span>
+                    <span class="text-2xl text-green-800 font-extrabold" id="summary-positive-total">--</span>
+                </div>
+                <div class="bg-red-50 p-4 rounded-xl border border-red-200 shadow-md">
+                    <span class="block text-xs font-medium text-red-700 mb-1">Total de Horas a Compensar (-)</span>
+                    <span class="text-2xl text-red-800 font-extrabold" id="summary-negative-total">--</span>
+                </div>
+            </div>
+        </div>
+        
+        <footer class="mt-8 pt-4 border-t text-center text-sm text-gray-500">
+            * Lembre-se de salvar o registro de entrada e saída de cada dia após a inserção.
+        </footer>
+    </div>
+</body>
+</html>
