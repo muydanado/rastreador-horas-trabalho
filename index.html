@@ -8,16 +8,27 @@
     <script type="module">
         // Importações do Firebase para persistência de dados
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
-        import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
         import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
-        // import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
-        // setLogLevel('Debug'); // Descomente para ver logs de debug no console
 
-        // --- Configurações do Ambiente (Injetadas pela plataforma) ---
-        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
-        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
-        // CORRIGIDO: Referência ajustada de 'initialAuthToken' para '__initial_auth_token'
-        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+        // --- Configurações do Ambiente (Para rodar no GitHub Pages ou Localmente) ---
+        
+        // 1. ID Fixo para a Coleção (Usado para organizar seus dados no Firestore)
+        const appId = 'rastreador-pessoal'; 
+
+        // 2. CONFIGURAÇÃO DO FIREBASE: VOCÊ DEVE PREENCHER AS CHAVES DO SEU PROJETO AQUI.
+        // Se você estiver rodando este código fora do Canvas (como no GitHub Pages), ESTES CAMPOS SÃO OBRIGATÓRIOS.
+        const userProvidedFirebaseConfig = {
+            apiKey: "SUA_API_KEY_AQUI", // <--- PREENCHA AQUI
+            authDomain: "SEU_AUTH_DOMAIN_AQUI", // <--- PREENCHA AQUI
+            projectId: "SEU_PROJECT_ID_AQUI", // <--- PREENCHA AQUI
+            storageBucket: "SEU_STORAGE_BUCKET_AQUI",
+            messagingSenderId: "SEU_MESSAGING_SENDER_ID_AQUI",
+            appId: "SEU_APP_ID_AQUI" // <--- PREENCHA AQUI
+        };
+
+        // Usa a configuração injetada (se existir) ou a fornecida pelo usuário
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : userProvidedFirebaseConfig;
 
         let app, db, auth;
         let userId = 'anon';
@@ -275,6 +286,25 @@
             }
         }
 
+        /**
+         * NOVO: Alterna a visibilidade dos detalhes do dia (Accordion-style) em mobile.
+         */
+        window.toggleDayDetails = function(day) {
+            const details = document.getElementById(`details-${day}`);
+            const row = document.getElementById(`row-${day}`);
+            
+            // Só executa o toggle se for uma tela pequena (max-width de 768px, que é o padrão md:)
+            if (window.innerWidth < 768) { 
+                if (details.classList.contains('hidden')) {
+                    details.classList.remove('hidden');
+                    row.classList.add('shadow-xl', 'ring-2', 'ring-indigo-400'); // Adiciona destaque ao abrir
+                } else {
+                    details.classList.add('hidden');
+                    row.classList.remove('shadow-xl', 'ring-2', 'ring-indigo-400');
+                }
+            }
+        }
+
 
         // --- Lógica de Renderização da Lista de Dias ---
 
@@ -313,8 +343,12 @@
                 const entryDisabled = isWeekend || isHomeOffice;
                 const exitDisabled = isWeekend || isHomeOffice;
 
-                const entryInputClass = entryDisabled ? 'bg-gray-200/50 cursor-not-allowed' : 'bg-white/90';
-                const exitInputClass = exitDisabled ? 'bg-gray-200/50 cursor-not-allowed' : 'bg-white/90';
+                // Estilo dos campos de hora (cinza claro para desativado)
+                const disabledInputClass = 'bg-gray-100 cursor-not-allowed';
+                const enabledInputClass = 'bg-white/90';
+
+                const entryInputClass = entryDisabled ? disabledInputClass : enabledInputClass;
+                const exitInputClass = exitDisabled ? disabledInputClass : enabledInputClass;
                 
                 const saveButtonClasses = isWeekend 
                     ? 'bg-gray-300 text-gray-500 cursor-not-allowed' 
@@ -322,6 +356,18 @@
                 const clearButtonClasses = isWeekend 
                     ? 'bg-gray-200 text-gray-400 cursor-not-allowed' 
                     : 'bg-red-100 text-red-600 hover:bg-red-200';
+
+                // --- Lógica de Fundo da Linha ---
+                let rowBgClass;
+                if (isWeekend) {
+                    rowBgClass = 'bg-red-50/70 border-red-300 opacity-70';
+                } else if (isHomeOffice) {
+                    // Fundo para Home Office (Azul claro)
+                    rowBgClass = 'bg-indigo-50/70 border-indigo-300';
+                } else {
+                    rowBgClass = 'bg-white border-gray-200';
+                }
+                // --- FIM Lógica de Fundo da Linha ---
 
                 // --- Lógica de exibição da Saída Sugerida ---
                 let suggestedExitTimeDisplay = ' -- ';
@@ -335,67 +381,132 @@
                         suggestedExitTimeDisplay = calculateSuggestedExit(entry);
                     }
                 }
+                
+                // --- Determinar Status para o Resumo Mobile ---
+                let statusText = 'Pendente';
+                let statusColor = 'text-yellow-600';
+                if (isWeekend) {
+                    statusText = 'Fim de Semana';
+                    statusColor = 'text-gray-500';
+                } else if (isHomeOffice) {
+                    statusText = `HO (${entry || '--'} / ${exit || '--'})`;
+                    statusColor = 'text-indigo-600';
+                } else if (entry && exit) {
+                    statusText = `Salvo (${entry} / ${exit})`;
+                    statusColor = 'text-green-600';
+                }
 
                 const dayDiv = document.createElement('div');
-                dayDiv.className = `p-4 rounded-xl shadow-md transition-all 
-                                    ${isWeekend ? 'bg-red-50/70 border-red-300 opacity-70' : 'bg-white border-gray-200'} 
+                // ID da linha para facilitar o JS (especialmente o toggle)
+                dayDiv.id = `row-${day}`;
+                dayDiv.className = `p-0 rounded-xl shadow-md transition-all ${rowBgClass} 
                                     ${isToday ? 'ring-2 ring-indigo-500/60 border-indigo-600 font-bold' : 'hover:shadow-lg'}
-                                    border grid grid-cols-1 md:grid-cols-5 md:gap-4 items-center`;
+                                    border grid grid-cols-1 items-start`;
                 
                 dayDiv.innerHTML = `
-                    <!-- Coluna 1: Dia e Semana + Checkbox HO (1 col) -->
-                    <div class="col-span-full md:col-span-1 flex flex-col items-start justify-center mb-2 md:mb-0 md:border-r md:border-gray-200 md:pr-4">
-                        <span class="text-3xl text-indigo-800 font-extrabold">${day}</span>
-                        <span class="text-sm font-medium text-gray-500">${dayOfWeek}</span>
+                    <!-- Resumo Fixo do Dia (Accordion Trigger: Mobile) -->
+                    <!-- Novo Layout: grid-cols-2 (mobile) ou grid-cols-5 (desktop) -->
+                    <div onclick="${isWeekend ? '' : `toggleDayDetails(${day})`}"
+                         class="p-4 grid grid-cols-2 md:grid-cols-5 md:gap-4 items-center cursor-pointer grid-row-compact">
                         
-                        <!-- Checkbox Home Office -->
-                        <div class="mt-2 flex items-center space-x-2">
-                            <input type="checkbox" id="ho-${day}" data-day="${day}" ${isHomeOffice ? 'checked' : ''}
+                        <!-- COLUNA 1: Dia, Semana, HO, e Resumo Mobile -->
+                        <!-- Largura da Coluna 1 reduzida via CSS personalizado para 15% -->
+                        <div class="col-span-1 md:col-span-1 flex flex-col items-start justify-center md:space-y-1">
+                            <!-- Dia e Dia da Semana na mesma linha -->
+                            <div class="flex items-baseline space-x-1">
+                                <span class="text-xl text-indigo-800 font-extrabold">${day}</span>
+                                <span class="text-xs font-medium text-gray-500">${dayOfWeek}</span>
+                            </div>
+                            
+                            <!-- HO Checkbox for Desktop (Moved here - Col 1) -->
+                            <div class="hidden md:flex items-center space-x-1">
+                                <input type="checkbox" id="ho-${day}" data-day="${day}" ${isHomeOffice ? 'checked' : ''}
+                                    onchange="handleHomeOfficeChange(this)"
+                                    class="h-3 w-3 text-indigo-600 border-gray-300 rounded focus:ring-indigo-500 cursor-pointer"
+                                    ${disabledAttr}>
+                                <label for="ho-${day}" class="text-xs font-medium text-gray-600 select-none">Home Office</label>
+                            </div>
+                            
+                            <!-- Resumo de Status (Mobile only) -->
+                            <div class="md:hidden col-span-full">
+                                <span class="text-sm font-semibold ${statusColor}">${statusText}</span>
+                            </div>
+                        </div>
+                        
+                        <!-- Mobile Status Summary (Mobile only, must take col-span-1 on mobile grid-cols-2) -->
+                        <div class="md:hidden col-span-1 flex justify-end items-center">
+                             <span class="text-sm font-semibold ${statusColor}">${statusText}</span>
+                        </div>
+
+                        <!-- Colunas 2, 3, 4, 5 (APENAS DESKTOP) -->
+
+                        <!-- COLUNA 2: ENTRADA -->
+                        <div class="hidden md:block md:col-span-1">
+                            <label for="entry-${day}" class="block text-xs font-medium text-gray-500">Entrada</label>
+                            <input type="time" id="entry-${day}" value="${entry}" data-day="${day}" onchange="handleEntryChange(this)" class="mt-1 block w-full rounded-lg border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2 border ${entryInputClass} text-sm font-medium" ${entryDisabled ? 'disabled' : ''}>
+                        </div>
+
+                        <!-- COLUNA 3: SAÍDA SUGERIDA -->
+                        <div class="hidden md:block md:col-span-1">
+                            <span class="block text-xs font-medium text-gray-500">Saída Sug. (Comp. Total):</span>
+                            <div class="text-sm font-bold p-2 rounded-lg ${entry ? 'bg-yellow-100 text-yellow-800' : 'bg-gray-100 text-gray-500'}">
+                                 <span id="suggested-exit-${day}">${suggestedExitTimeDisplay}</span>
+                            </div>
+                        </div>
+
+                        <!-- COLUNA 4: SAÍDA REAL -->
+                        <div class="hidden md:block md:col-span-1">
+                            <label for="exit-${day}" class="block text-xs font-medium text-gray-500">Saída Real</label>
+                            <input type="time" id="exit-${day}" value="${exit}" data-day="${day}" class="mt-1 block w-full rounded-lg border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2 border ${exitInputClass} text-sm font-medium" ${exitDisabled ? 'disabled' : ''}>
+                        </div>
+
+                        <!-- COLUNA 5: BOTÕES (AÇÕES) -->
+                        <!-- Botões lado a lado (flex-row) com PADDING p-2 para igualar altura do input -->
+                        <div class="hidden md:flex md:col-span-1 flex-row space-x-1 justify-center items-end h-full pt-4 pb-1">
+                            <button onclick="saveDayRecord(${day})" class="p-2 flex-1 rounded-lg transition duration-150 shadow-md text-xs font-bold ${saveButtonClasses}" ${disabledAttr}>Salvar</button>
+                            <button onclick="confirmDeleteRecord(${day})" class="p-2 flex-1 rounded-lg transition duration-150 shadow-md text-xs font-bold ${clearButtonClasses}" ${disabledAttr}>Limpar</button>
+                        </div>
+                    </div>
+
+                    <!-- Detalhes Colapsáveis (VISÍVEL SÓ NO MOBILE, HIDE BY DEFAULT) -->
+                    <div id="details-${day}" class="p-4 pt-0 md:p-0 grid grid-cols-1 gap-3 border-t border-gray-200/50 hidden md:grid md:hidden">
+                        
+                        <!-- Checkbox HO no Mobile -->
+                        <div class="flex items-center space-x-2 mt-2 md:hidden">
+                            <input type="checkbox" id="ho-mobile-${day}" data-day="${day}" ${isHomeOffice ? 'checked' : ''}
                                 onchange="handleHomeOfficeChange(this)"
                                 class="h-4 w-4 text-indigo-600 border-gray-300 rounded focus:ring-indigo-500 cursor-pointer"
                                 ${disabledAttr}>
-                            <label for="ho-${day}" class="text-xs font-medium text-gray-600 select-none">Home Office</label>
+                            <label for="ho-mobile-${day}" class="text-xs font-medium text-gray-600 select-none">Home Office</label>
                         </div>
-                    </div>
+                        
+                        <!-- Grid de Inputs 2x2 para mobile -->
+                        <div class="grid grid-cols-2 gap-4">
+                            <!-- Entrada -->
+                            <div>
+                                <label for="entry-${day}" class="block text-xs font-medium text-gray-500">Entrada</label>
+                                <input type="time" id="entry-${day}" value="${entry}" data-day="${day}" onchange="handleEntryChange(this)" class="mt-1 block w-full rounded-lg border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2 border ${entryInputClass} text-lg font-medium" ${entryDisabled ? 'disabled' : ''}>
+                            </div>
 
-                    <!-- Coluna 2: Entrada (1 col) -->
-                    <div class="col-span-full md:col-span-1 mb-2 md:mb-0">
-                        <label for="entry-${day}" class="block text-xs font-medium text-gray-500">Entrada</label>
-                        <input type="time" id="entry-${day}" value="${entry}" data-day="${day}"
-                            onchange="handleEntryChange(this)"
-                            class="mt-1 block w-full rounded-lg border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2 border ${entryInputClass} text-lg font-medium"
-                            ${entryDisabled ? 'disabled' : ''}>
-                    </div>
+                            <!-- Saída Sugerida -->
+                            <div>
+                                <span class="block text-xs font-medium text-gray-500">Saída Sug. (Comp. Total):</span>
+                                <div class="text-lg font-bold p-2 rounded-lg ${entry ? 'bg-yellow-100 text-yellow-800' : 'bg-gray-100 text-gray-500'}">
+                                     <span id="suggested-exit-${day}">${suggestedExitTimeDisplay}</span>
+                                </div>
+                            </div>
 
-                    <!-- Coluna 3: Saída Sugerida (1 col) -->
-                    <div class="col-span-full md:col-span-1 mb-2 md:mb-0">
-                        <span class="block text-xs font-medium text-gray-500">Saída Sug. (Comp. Total):</span>
-                        <div class="text-lg font-bold p-2 rounded-lg ${entry ? 'bg-yellow-100 text-yellow-800' : 'bg-gray-100 text-gray-500'}">
-                             <span id="suggested-exit-${day}">${suggestedExitTimeDisplay}</span>
+                            <!-- Saída Real -->
+                            <div>
+                                <label for="exit-${day}" class="block text-xs font-medium text-gray-500">Saída Real</label>
+                                <input type="time" id="exit-${day}" value="${exit}" data-day="${day}" class="mt-1 block w-full rounded-lg border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2 border ${exitInputClass} text-lg font-medium" ${exitDisabled ? 'disabled' : ''}>
+                            </div>
                         </div>
-                    </div>
 
-                    <!-- Coluna 4: Saída Real (1 col) -->
-                    <div class="col-span-full md:col-span-1 mb-2 md:mb-0">
-                        <label for="exit-${day}" class="block text-xs font-medium text-gray-500">Saída Real</label>
-                        <input type="time" id="exit-${day}" value="${exit}" data-day="${day}"
-                            class="mt-1 block w-full rounded-lg border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2 border ${exitInputClass} text-lg font-medium"
-                            ${exitDisabled ? 'disabled' : ''}>
-                    </div>
-                    
-                    <!-- Coluna 5: Botões Salvar/Limpar (1 col, empilhados) -->
-                    <div class="col-span-full md:col-span-1 mb-2 md:mb-0 flex flex-col justify-center h-full">
-                        <div class="flex flex-col space-y-1.5 mt-2"> 
-                            <button onclick="saveDayRecord(${day})"
-                                class="p-2.5 rounded-lg transition duration-150 shadow-md text-sm font-bold ${saveButtonClasses}"
-                                ${disabledAttr}>
-                                Salvar
-                            </button>
-                            <button onclick="confirmDeleteRecord(${day})"
-                                class="p-2.5 rounded-lg transition duration-150 shadow-md text-sm font-bold ${clearButtonClasses}"
-                                ${disabledAttr}>
-                                Limpar
-                            </button>
+                        <!-- Botões Mobile -->
+                        <div class="flex space-x-3 mt-4">
+                            <button onclick="saveDayRecord(${day})" class="flex-1 p-3 rounded-lg transition duration-150 shadow-md text-sm font-bold ${saveButtonClasses}" ${disabledAttr}>Salvar</button>
+                            <button onclick="confirmDeleteRecord(${day})" class="flex-1 p-3 rounded-lg transition duration-150 shadow-md text-sm font-bold ${clearButtonClasses}" ${disabledAttr}>Limpar</button>
                         </div>
                     </div>
                 `;
@@ -436,17 +547,27 @@
             
             // 1. Atualiza Saldo Acumulado (agora 4xl)
             const balanceColor = totalBalanceMinutes > 0 ? 'text-green-300' : totalBalanceMinutes < 0 ? 'text-red-300' : 'text-white';
-            totalBalanceEl.innerHTML = `
-                <span class="text-base font-medium text-white/80 block mb-1">Saldo Acumulado:</span>
-                <span class="text-4xl font-extrabold ${balanceColor}">
-                    ${formatDuration(totalBalanceMinutes)}
-                </span>
-            `;
+            const totalBalanceValueEl = document.getElementById('total-balance-value');
+            
+            if (totalBalanceValueEl) {
+                 // SÓ ATUALIZA O VALOR DENTRO DA FUNÇÃO renderCalendar
+                 totalBalanceValueEl.textContent = formatDuration(totalBalanceMinutes);
+                 totalBalanceValueEl.className = `text-xl sm:text-2xl font-extrabold ${balanceColor}`;
+            } else {
+                 // Fallback para o caso de o JS ser mais rápido que o render da DOM
+                 totalBalanceEl.innerHTML = `
+                    <span class="text-xs font-medium text-white/80 block mb-1">Saldo Acumulado:</span>
+                    <span id="total-balance-value" class="text-xl sm:text-2xl font-extrabold ${balanceColor}">
+                        ${formatDuration(totalBalanceMinutes)}
+                    </span>
+                 `;
+            }
 
             // 2. Atualiza a Coluna 3 do cabeçalho
             suggestionLabelEl.textContent = suggestionLabel;
+            // ALTERADO: Tamanho do valor para text-xl (mobile) / text-2xl (desktop)
             entrySuggestionTimeEl.textContent = suggestionTime;
-            entrySuggestionTimeEl.className = `text-4xl font-extrabold ${suggestionTextColor}`;
+            entrySuggestionTimeEl.className = `text-xl sm:text-2xl font-extrabold ${suggestionTextColor}`;
 
 
             // 3. Remove conteúdo da seção de ajuste longo (mantendo o div vazio)
@@ -469,14 +590,30 @@
             const day = checkbox.dataset.day;
             const isChecked = checkbox.checked;
             
+            // Pega o div da linha inteira (o contêiner com a classe 'grid')
+            const dayDiv = checkbox.closest('.grid'); 
+
+            // Referência aos campos tanto no layout desktop quanto mobile
             const entryInput = document.getElementById(`entry-${day}`);
             const exitInput = document.getElementById(`exit-${day}`);
+            const hoMobileCheckbox = document.getElementById(`ho-mobile-${day}`);
             
-            // Classes para desabilitar visualmente
-            const disabledClass = 'bg-gray-200/50 cursor-not-allowed';
-            // FIX: Dividir a string de classes para usar com classList.add/remove
-            const disabledClasses = disabledClass.split(' '); 
+            // Classes de estilo dos inputs
+            const disabledInputClass = 'bg-gray-100 cursor-not-allowed';
+            const disabledClasses = disabledInputClass.split(' '); 
             const enabledClass = 'bg-white/90';
+            
+            // Classes de fundo da linha
+            const hoRowClasses = 'bg-indigo-50/70 border-indigo-300';
+            const defaultRowClasses = 'bg-white border-gray-200';
+            
+            // Sincroniza o checkbox mobile/desktop
+            if (checkbox.id === `ho-${day}` && hoMobileCheckbox) {
+                hoMobileCheckbox.checked = isChecked;
+            } else if (checkbox.id === `ho-mobile-${day}` && document.getElementById(`ho-${day}`)) {
+                document.getElementById(`ho-${day}`).checked = isChecked;
+            }
+
 
             if (isChecked) {
                 // Set standard times
@@ -487,11 +624,15 @@
                 entryInput.disabled = true;
                 exitInput.disabled = true;
                 
+                // Estilo dos inputs
                 entryInput.classList.remove(enabledClass);
-                entryInput.classList.add(...disabledClasses); // FIX: Usa spread operator
-                
+                entryInput.classList.add(...disabledClasses); 
                 exitInput.classList.remove(enabledClass);
-                exitInput.classList.add(...disabledClasses); // FIX: Usa spread operator
+                exitInput.classList.add(...disabledClasses); 
+                
+                // Estilo da LINHA INTEIRA
+                defaultRowClasses.split(' ').forEach(cls => dayDiv.classList.remove(cls));
+                hoRowClasses.split(' ').forEach(cls => dayDiv.classList.add(cls));
 
                 // Trigger change to update suggested exit display
                 handleEntryChange(entryInput); 
@@ -502,11 +643,15 @@
                 entryInput.disabled = false;
                 exitInput.disabled = false;
                 
-                entryInput.classList.remove(...disabledClasses); // FIX: Usa spread operator
+                // Estilo dos inputs
+                entryInput.classList.remove(...disabledClasses); 
                 entryInput.classList.add(enabledClass);
-                
-                exitInput.classList.remove(...disabledClasses); // FIX: Usa spread operator
+                exitInput.classList.remove(...disabledClasses); 
                 exitInput.classList.add(enabledClass);
+                
+                // Estilo da LINHA INTEIRA
+                hoRowClasses.split(' ').forEach(cls => dayDiv.classList.remove(cls));
+                defaultRowClasses.split(' ').forEach(cls => dayDiv.classList.add(cls));
                 
                 // Clear suggested exit display
                 document.getElementById(`suggested-exit-${day}`).textContent = ' -- ';
@@ -533,14 +678,15 @@
         // Chamado ao clicar no botão 'Salvar'
         window.saveDayRecord = async function(day) {
             const dayStr = String(day);
+            // Inputs são sempre referenciados pelo ID, mesmo que estejam ocultos
             const entryInput = document.getElementById(`entry-${day}`);
             const exitInput = document.getElementById(`exit-${day}`);
             
             const entryTimeStr = entryInput.value;
             const exitTimeStr = exitInput.value;
 
-            // NOVO: Captura o estado HO
-            const hoCheckbox = document.getElementById(`ho-${day}`);
+            // NOVO: Captura o estado HO (usando o ID do checkbox principal)
+            const hoCheckbox = document.getElementById(`ho-${day}`) || document.getElementById(`ho-mobile-${day}`);
             const isHomeOffice = hoCheckbox ? hoCheckbox.checked : false;
 
             if (!entryTimeStr && !exitTimeStr) {
@@ -603,7 +749,7 @@
                 // O onSnapshot garantirá que a tela seja atualizada com o novo saldo total e a nova sugestão de entrada.
             } catch (error) {
                 console.error("Erro ao salvar registro no Firestore:", error);
-                showMessage('Erro ao salvar os dados. Verifique a conexão.', 'bg-red-600');
+                showMessage('Erro ao salvar os dados.', 'bg-red-600');
             }
         }
         
@@ -662,6 +808,7 @@
 
         function getMonthCollectionPath() {
             // Caminho para dados privados do usuário: /artifacts/{appId}/users/{userId}/work_log
+            // Usamos o appId fixo 'rastreador-pessoal'
             return `artifacts/${appId}/users/${userId}/work_log`;
         }
 
@@ -705,9 +852,27 @@
         }
 
         async function initFirebase() {
-            if (!firebaseConfig) {
-                document.getElementById('app-container').innerHTML = '<p class="text-center text-red-500">Configuração do Firebase não encontrada.</p>';
-                return;
+            
+            // Verifica se a chave de API foi preenchida
+            if (!firebaseConfig.apiKey || firebaseConfig.apiKey === "SUA_API_KEY_AQUI") {
+                 document.getElementById('app-container').innerHTML = `
+                    <div class="text-center p-8 bg-white rounded-xl shadow-lg mt-10">
+                        <p class="text-xl font-bold text-red-600 mb-3">CONEXÃO FIREBASE REQUERIDA</p>
+                        <p class="text-gray-700">Para rodar este aplicativo no GitHub Pages ou localmente, você deve inserir suas chaves de configuração do Firebase no código fonte.</p>
+                        <ul class="text-left text-sm text-gray-600 mt-4 list-disc list-inside">
+                            <li><strong>1. Crie um Projeto Firebase</strong> e ative o Firestore e o Authentication (Login Anônimo).</li>
+                            <li><strong>2. Encontre suas chaves:</strong> Vá em Configurações do Projeto > Geral > Seus Apps > Configuração.</li>
+                            <li><strong>3. Copie as chaves:</strong> Cole os valores de <code>apiKey</code>, <code>projectId</code> e <code>appId</code> na constante <code>userProvidedFirebaseConfig</code> no arquivo HTML.</li>
+                        </ul>
+                        <p class="text-sm text-red-500 mt-4">
+                            Se estiver no Canvas, ignore esta mensagem; o Firebase será inicializado automaticamente.
+                        </p>
+                    </div>
+                `;
+                // Se estiver no Canvas, deixa o processo falhar e usa a config injetada (se a injeção for bem sucedida, ele continua)
+                if (typeof __firebase_config === 'undefined') {
+                    return; 
+                }
             }
             
             try {
@@ -715,14 +880,9 @@
                 db = getFirestore(app);
                 auth = getAuth(app);
                 
-                // Autenticação com o token fornecido ou anônima
-                if (initialAuthToken) {
-                    const userCredential = await signInWithCustomToken(auth, initialAuthToken);
-                    userId = userCredential.user.uid;
-                } else {
-                    const userCredential = await signInAnonymously(auth);
-                    userId = userCredential.user.uid;
-                }
+                // Login Anônimo (Melhor para aplicações pessoais no GitHub Pages)
+                const userCredential = await signInAnonymously(auth);
+                userId = userCredential.user.uid;
                 
                 loadMonthData();
             } catch (error) {
@@ -787,6 +947,34 @@
         #fixed-controls {
             background-color: #eef2ff;
         }
+        /* Otimização da primeira coluna em desktop */
+        .grid-row-compact > div:first-child {
+            /* Coluna 1: Data / Dia / HO */
+            flex-basis: 15%; /* Reduz a largura da primeira coluna */
+            max-width: 15%;
+        }
+        .grid-row-compact > div:not(:first-child):not(:last-child) {
+            /* Colunas de input */
+            flex-basis: 25%;
+            max-width: 25%;
+        }
+        .grid-row-compact > div:last-child {
+            /* Coluna 5: Botões */
+            flex-basis: 10%;
+            max-width: 10%;
+        }
+
+        /* Aplica a otimização apenas em telas grandes */
+        @media (min-width: 768px) {
+            .grid-row-compact {
+                display: flex !important;
+                gap: 1rem;
+                padding: 0.5rem 1rem !important; /* Reduz o padding vertical da linha inteira */
+            }
+            .grid-row-compact > div {
+                flex-grow: 1;
+            }
+        }
     </style>
 </head>
 <body class="p-0 min-h-screen"> <!-- Remove padding do body, coloca no fixo -->
@@ -803,48 +991,56 @@
     </div>
     
     <!-- Container Fixo no Topo -->
-    <div id="fixed-controls" class="fixed top-0 left-0 right-0 z-50 shadow-xl py-2 px-4 md:px-8">
+    <div id="fixed-controls" class="fixed top-0 left-0 right-0 z-50 shadow-xl py-1 px-3 md:px-8">
         <div class="max-w-7xl mx-auto">
             
-            <!-- CABEÇALHO COMPACTADO -->
-            <header class="mb-1">
-                <p class="text-sm font-semibold text-gray-500" id="user-id-display"></p>
-            </header>
-
             <!-- Seletor de Mês e Resumo de Saldo em 3 Colunas -->
-            <div class="p-3 sm:p-4 rounded-3xl bg-gradient-to-br from-indigo-600 to-blue-700 shadow-xl text-white">
+            <div class="p-2 sm:p-4 rounded-3xl bg-gradient-to-br from-indigo-600 to-blue-700 shadow-xl text-white">
                 
-                <!-- Título + Mensagem na mesma linha -->
+                <!-- Título + ID do Usuário + Mensagem na mesma linha horizontal -->
                 <div class="flex justify-between items-center mb-2 border-b border-white/30 pb-1">
-                    <h3 class="text-xl font-semibold">Controle de Saldo Mensal</h3>
+                    <h3 class="text-lg font-semibold flex items-center space-x-2">
+                        <span>Controle de Saldo Mensal</span>
+                        <!-- Adicionado o separador "/" e o ID com peso normal (font-normal) -->
+                        <span class="mx-2 font-normal">/</span>
+                        <span id="user-id-display" class="text-lg font-normal text-white/90"></span> 
+                    </h3>
                     <div id="message-box" class="opacity-0 text-sm font-medium transition-all duration-300"></div>
                 </div>
                 
-                <div id="summary-metrics" class="grid grid-cols-1 sm:grid-cols-3 gap-6 text-center">
+                <div id="summary-metrics" class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-center">
                     
                     <!-- COLUNA 1: SELETOR DE MÊS -->
-                    <div class="flex flex-col items-center justify-center p-2 rounded-lg bg-white/10">
-                        <span class="text-base font-light text-white/80 mb-2">Mês Atual</span>
-                        <div class="flex items-center space-x-3">
-                            <button onclick="changeMonth(-1)" class="p-1.5 bg-indigo-800/70 text-white rounded-full hover:bg-indigo-700 transition duration-150 shadow-md" aria-label="Mês anterior">
-                                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" /></svg>
+                    <div class="flex flex-col items-center justify-center p-1 rounded-lg bg-white/10">
+                        <!-- Rótulo Mês Atual para text-xs font-medium -->
+                        <span class="text-xs font-medium text-white/80">Mês Atual</span>
+                        <div class="flex items-center space-x-2">
+                            <button onclick="changeMonth(-1)" class="p-1 bg-indigo-800/70 text-white rounded-full hover:bg-indigo-700 transition duration-150 shadow-md" aria-label="Mês anterior">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" /></svg>
                             </button>
-                            <h2 id="month-title" class="text-2xl font-extrabold tracking-wider"></h2>
-                            <button onclick="changeMonth(1)" class="p-1.5 bg-indigo-800/70 text-white rounded-full hover:bg-indigo-700 transition duration-150 shadow-md" aria-label="Próximo mês">
-                                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" /></svg>
+                            <h2 id="month-title" class="text-xl font-extrabold tracking-wider"></h2>
+                            <button onclick="changeMonth(1)" class="p-1 bg-indigo-800/70 text-white rounded-full hover:bg-indigo-700 transition duration-150 shadow-md" aria-label="Próximo mês">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" /></svg>
                             </button>
                         </div>
                     </div>
 
                     <!-- COLUNA 2: SALDO ACUMULADO (LÍQUIDO) -->
-                    <div id="total-balance" class="p-3 border-t border-white/30 sm:border-t-0 sm:border-l">
-                        <span class="text-base font-medium text-white/80 block mb-1">Calculando Saldo...</span>
+                    <div id="total-balance" class="p-1 border-t border-white/30 sm:border-t-0 sm:border-l">
+                        <!-- Rótulo já estava em text-xs font-medium -->
+                        <span class="text-xs font-medium text-white/80 block mb-1">Saldo Acumulado:</span>
+                        <!-- Valor ajustado para text-xl / text-2xl -->
+                        <span id="total-balance-value" class="text-xl sm:text-2xl font-extrabold text-white">
+                            Calculando Saldo...
+                        </span>
                     </div>
                     
                     <!-- COLUNA 3: ENTRADA/SAÍDA SUGERIDA (Dinâmico) -->
-                    <div id="suggested-entry-summary" class="p-3 border-t border-white/30 sm:border-t-0 sm:border-l">
-                        <span class="text-base font-medium text-white/80 block mb-1">Entrada Sug. P/ Comp. (+):</span> 
-                        <span id="entry-suggestion-time" class="text-4xl font-extrabold text-white">--</span>
+                    <div id="suggested-entry-summary" class="p-1 border-t border-white/30 sm:border-t-0 sm:border-l">
+                        <!-- Rótulo já estava em text-xs font-medium -->
+                        <span class="text-xs font-medium text-white/80 block mb-1">Entrada Sug. P/ Comp. (+):</span> 
+                        <!-- Valor ajustado para text-xl / text-2xl -->
+                        <span id="entry-suggestion-time" class="text-xl sm:text-2xl font-extrabold text-white">--</span>
                     </div>
                 </div>
 
